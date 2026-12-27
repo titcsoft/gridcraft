@@ -350,6 +350,23 @@ fn wrap_text_keeps_dates_on_one_line_in_pdf() {
 }
 
 #[test]
+fn a_number_a_little_too_wide_for_its_column_prints_smaller_and_not_as_hashes() {
+    let printed = |code: &str, width: u32, wrap: bool| {
+        let mut s = s();
+        s.execute("range.setValues", json!({"range": "A1", "values": [[3_500_000]]})).unwrap();
+        s.execute("home.numberFormat", json!({"range": "A1", "code": code})).unwrap();
+        s.execute("home.columnWidth", json!({"cols": "A:A", "width": width})).unwrap();
+        s.execute("home.wrapText", json!({"range": "A1", "on": wrap})).unwrap();
+        pdf_pages(&mut s).remove(0)
+    };
+    // Seven digits at 11 pt are 57 px wide in Helvetica and 52 in Calibri.
+    for (code, wrap) in [("General", false), ("General", true), ("0", false), ("0", true)] {
+        assert!(printed(code, 56, wrap).contains("(3500000) Tj"), "{code} {wrap}");
+    }
+    assert!(printed("0", 40, false).contains("(##"));
+}
+
+#[test]
 fn rotated_wrapped_dates_fit_the_row_height_in_pdf() {
     for (angle, matrix) in [("up", "\n0 1 -1 0 "), ("down", "\n0 -1 1 0 ")] {
         let mut s = s();

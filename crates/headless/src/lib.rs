@@ -11,6 +11,8 @@
 //! [`export`] reads a room's snapshot as a person joining does and writes an `.xlsx`, or an
 //! `.xlsm` when the workbook holds a VBA project.
 //!
+//! [`to_pdf`] draws a file with no room, for a preview.
+//!
 //! Each call is bounded:
 //! - the input size is capped before anything is read;
 //! - the reader's own limits bound what a file expands to;
@@ -31,9 +33,13 @@
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use gridcraft_engine::cmd::print;
 use gridcraft_engine::collab::{Link, View};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{DocState, Session, Trust};
+/// For [`to_pdf`]: Regular, Bold, Italic and Bold Italic of a sans, a serif and a monospaced font, in
+/// that order, as wide as Arial, Times New Roman and Courier New.
+pub use gridcraft_pdf::embed_fonts;
 use gridcraft_xlsx::Format;
 
 pub const SCHEMA: u32 = gridcraft_engine::collab::SCHEMA;
@@ -44,12 +50,14 @@ pub struct Limits {
     pub max_input: usize,
     /// The most cells, on all sheets, a workbook may hold.
     pub max_cells: usize,
+    /// The most pages [`to_pdf`] draws; the rest are left out.
+    pub max_pages: usize,
     pub deadline: Duration,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_input: 64 << 20, max_cells: 5_000_000, deadline: Duration::from_secs(90) }
+        Limits { max_input: 64 << 20, max_cells: 5_000_000, max_pages: 200, deadline: Duration::from_secs(90) }
     }
 }
 
@@ -125,23 +133,55 @@ fn too_big(bytes: &[u8], limits: &Limits) -> Result<(), Error> {
     Ok(())
 }
 
+/// Only a label: [`workbook_file`] lets in no format the reader would tell by its extension.
+const NAME: &str = "Workbook.xlsx";
+
+fn workbook_file(file: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
+    too_big(file, limits)?;
+    match gridcraft_xlsx::sniff(file) {
+        Format::Xlsx | Format::Xlsb | Format::Ods | Format::Xls => Ok(file.to_vec()),
+        Format::Encrypted => Err(Error::Read("the workbook is password-protected".into())),
+        Format::Csv | Format::LegacyBinary | Format::Unknown => Err(Error::UnknownFormat),
+    }
+}
+
+fn read(file: Vec<u8>, limits: &Limits) -> Result<(Workbook, Vec<String>), Error> {
+    let read = gridcraft_engine::io::open_bytes(NAME, &file).map_err(|e| Error::Read(e.to_string()))?;
+    check_size(&read.0, limits)?;
+    Ok(read)
+}
+
+/// Draws the visible sheets of a workbook file as one PDF. A sheet with no fit-to-pages setting is
+/// fitted to one page wide, so that no row is cut. Without [`embed_fonts`] first, Vietnamese letters
+/// depend on the PDF reader's fonts.
+pub fn to_pdf(file: &[u8], limits: &Limits) -> Result<Vec<u8>, Error> {
+    let file = workbook_file(file, limits)?;
+    let limits = *limits;
+    bounded(&limits, move || {
+        let (mut wb, _) = read(file, &limits)?;
+        for sheet in &mut wb.sheets {
+            Arc::make_mut(sheet).print.fit_to.get_or_insert((1, 0));
+        }
+        let mut layouts = print::layouts(&wb, &print::PrintOptions { all_sheets: true, ..Default::default() });
+        let mut room = limits.max_pages;
+        for sheet in &mut layouts {
+            sheet.pages.truncate(room);
+            room -= sheet.pages.len();
+        }
+        let pdf = print::render_pdf(&wb, &layouts, &wb.props.title, "").map_err(|e| Error::Write(e.to_string()))?;
+        Ok(pdf.bytes)
+    })
+}
+
 /// Writes a workbook file (`.xlsx`, `.xlsm`, `.xlsb`, `.ods` or `.xls`, told apart by its bytes)
 /// into a new room. A password-protected one is refused: no one is there to give the password.
 pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
-    too_big(file, limits)?;
-    match gridcraft_xlsx::sniff(file) {
-        Format::Xlsx | Format::Xlsb | Format::Ods | Format::Xls => {}
-        Format::Encrypted => return Err(Error::Read("the workbook is password-protected".into())),
-        Format::Csv | Format::LegacyBinary | Format::Unknown => return Err(Error::UnknownFormat),
-    }
-    let (file, limits) = (file.to_vec(), *limits);
+    let file = workbook_file(file, limits)?;
+    let limits = *limits;
     bounded(&limits, move || {
-        let name = "Workbook.xlsx".to_string();
-        let (wb, mut left_out) = gridcraft_engine::io::open_bytes(&name, &file).map_err(|e| Error::Read(e.to_string()))?;
-        drop(file);
-        check_size(&wb, &limits)?;
+        let (wb, mut left_out) = read(file, &limits)?;
         let mut s = Session::new();
-        s.add_document(DocState::new(wb, None, name, Trust::FromFile));
+        s.add_document(DocState::new(wb, None, NAME.into(), Trust::FromFile));
         let link = Link::new();
         left_out.extend(s.collab_seed(link.clone()).map_err(|e| Error::Room(e.to_string()))?);
         let snapshot = link.snapshot().map_err(|e| Error::Room(e.to_string()))?;

@@ -1,5 +1,7 @@
 //! Arabic shaping and subset Type3 fonts. Outlines use the same variation coordinates as the
 //! shaper; ActualText preserves the logical source independently of visual glyph order.
+//!
+//! After [`embed_fonts`], other text is set in the same subsets.
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write as _, sync::OnceLock};
 
 use harfrust::{Direction, ShaperData, ShaperInstance, UnicodeBuffer};
@@ -20,6 +22,22 @@ const MAX_SUBSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SUBSET_GLYPHS: usize = 16_384;
 const SYNTHETIC_BOLD_STROKE: f32 = 30.0;
 
+/// In the order of [`Font::ALL`], without Symbol, which is last.
+static STANDARD: OnceLock<Vec<Face>> = OnceLock::new();
+
+/// Embeds `faces`, in the order of [`Font::ALL`] without Symbol, in every PDF this process writes
+/// from now on; a second call changes nothing. Otherwise a PDF only names the standard fonts, whose
+/// encodings lack most Vietnamese letters.
+pub fn embed_fonts(faces: [&'static [u8]; FONT_COUNT - 1]) -> Result<(), Error> {
+    let faces = faces.into_iter().map(|bytes| Face::new(Cow::Borrowed(bytes), None)).collect::<Result<_, _>>()?;
+    let _ = STANDARD.set(faces);
+    Ok(())
+}
+
+pub(crate) fn embeds_standard_fonts() -> bool {
+    STANDARD.get().is_some()
+}
+
 /// How `text` set in `font` is drawn. Symbol keeps its own one-run encoding, and Arabic without
 /// an installed or bundled face falls back to the standard fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,8 +48,11 @@ pub(crate) enum Shaping {
 }
 
 pub(crate) fn shaping(font: Font, text: &str) -> Shaping {
-    if font == Font::Symbol || !needed(text) {
+    if font == Font::Symbol {
         return Shaping::Plain;
+    }
+    if !needed(text) {
+        return if embeds_standard_fonts() { Shaping::Shaped } else { Shaping::Plain };
     }
     match face(bold(font)) {
         Ok(None) => Shaping::NoFont,
@@ -74,18 +95,23 @@ struct Face {
 }
 
 impl Face {
-    fn new(bytes: Cow<'static, [u8]>, bold: bool) -> Result<Self, Error> {
-        let font = FontRef::from_index(&bytes, 0).map_err(|e| Error(format!("Invalid Arabic PDF font: {e}")))?;
-        if !"العربية١٢٣".chars().all(|ch| font.charmap().map(ch).is_some()) {
+    fn arabic(bytes: Cow<'static, [u8]>, bold: bool) -> Result<Self, Error> {
+        let face = Self::new(bytes, Some(if bold { 700.0 } else { 400.0 }))?;
+        if !"العربية١٢٣".chars().all(|ch| face.font().is_ok_and(|font| font.charmap().map(ch).is_some())) {
             return Err(Error("The PDF font lacks Arabic glyphs".into()));
         }
+        Ok(face)
+    }
+
+    fn new(bytes: Cow<'static, [u8]>, weight: Option<f32>) -> Result<Self, Error> {
+        let font = FontRef::from_index(&bytes, 0).map_err(|e| Error(format!("Invalid PDF font: {e}")))?;
         let data = ShaperData::new(&font);
-        let instance = ShaperInstance::from_variations(&font, [("wght", if bold { 700.0 } else { 400.0 })]);
+        let instance = ShaperInstance::from_variations(&font, weight.map(|weight| ("wght", weight)));
         Ok(Self { bytes, data, instance, synthetic_bold: false })
     }
 
     fn font(&self) -> Result<FontRef<'_>, Error> {
-        FontRef::from_index(&self.bytes, 0).map_err(|e| Error(format!("Invalid Arabic PDF font: {e}")))
+        FontRef::from_index(&self.bytes, 0).map_err(|e| Error(format!("Invalid PDF font: {e}")))
     }
 }
 
@@ -103,8 +129,11 @@ fn face(is_bold: bool) -> Result<Option<&'static Face>, Error> {
     cache.get_or_init(|| find_face(ARABIC_FONTS, &system_font_dirs(), is_bold)).as_ref().map(Option::as_ref).map_err(Error::clone)
 }
 
-fn loaded_face(font: Font) -> Result<&'static Face, Error> {
-    face(bold(font))?.ok_or_else(|| Error("Arabic PDF export needs Noto Sans Arabic".into()))
+fn loaded_face(font: Font, text: &str) -> Result<&'static Face, Error> {
+    if needed(text) {
+        return face(bold(font))?.ok_or_else(|| Error("Arabic PDF export needs Noto Sans Arabic".into()));
+    }
+    STANDARD.get().and_then(|faces| faces.get(font.index())).ok_or_else(|| Error("No PDF font is embedded for this text".into()))
 }
 
 fn bundled_match(fonts: &[(&str, &'static [u8])], is_bold: bool) -> Option<&'static [u8]> {
@@ -151,7 +180,7 @@ fn system_font_dirs() -> Vec<std::path::PathBuf> {
 fn find_face(bundled: &[(&str, &'static [u8])], dirs: &[std::path::PathBuf], is_bold: bool) -> Result<Option<Face>, Error> {
     use std::io::Read as _;
     if let Some(bytes) = bundled_match(bundled, is_bold) {
-        return Face::new(Cow::Borrowed(bytes), is_bold).map(Some);
+        return Face::arabic(Cow::Borrowed(bytes), is_bold).map(Some);
     }
     let filename = if is_bold { "NotoSansArabic-Bold.ttf" } else { "NotoSansArabic-Regular.ttf" };
     for dir in dirs {
@@ -170,11 +199,11 @@ fn find_face(bundled: &[(&str, &'static [u8])], dirs: &[std::path::PathBuf], is_
             if is_bold && name != filename && !has_weight_axis(&bytes) {
                 continue;
             }
-            return Face::new(Cow::Owned(bytes), is_bold).map(Some);
+            return Face::arabic(Cow::Owned(bytes), is_bold).map(Some);
         }
     }
     if let Some((name, bytes)) = bundled_fallback(bundled, is_bold) {
-        let mut face = Face::new(Cow::Borrowed(bytes), is_bold)?;
+        let mut face = Face::arabic(Cow::Borrowed(bytes), is_bold)?;
         face.synthetic_bold = needs_synthetic_bold(name, bytes, is_bold);
         return Ok(Some(face));
     }
@@ -229,7 +258,7 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
         return Err(Error("Arabic PDF text exceeds the 128 KiB per-line limit".into()));
     }
     let direction = if direction == TextDirection::Context { direction.resolve(text) } else { direction };
-    let face = loaded_face(font)?;
+    let face = loaded_face(font, text)?;
     let raw = face.font()?;
     let shaper = face.data.shaper(&raw).instance(Some(&face.instance)).build();
     let units = shaper.units_per_em();
@@ -322,7 +351,7 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
 
 pub(crate) fn vertical_extents(font: Font, text: &str, direction: TextDirection) -> Result<(f32, f32), Error> {
     let layout = layout(font, text, direction)?;
-    let face = loaded_face(font)?;
+    let face = loaded_face(font, text)?;
     let raw = face.font()?;
     let metrics = raw.glyph_metrics(Size::new(1000.0), skrifa::instance::LocationRef::new(face.instance.coords()));
     let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
@@ -425,13 +454,19 @@ fn is_control(ch: char) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Subset {
-    keys: BTreeMap<(u32, bool, bool, String), usize>,
+    keys: BTreeMap<(u32, GlyphStyle, String), usize>,
     glyphs: Vec<Glyph>,
     bytes: usize,
     /// Some text on the page set a run in the CJK CID font, so the page must declare it.
     pub(crate) uses_cid: bool,
     /// The faces (by [`Font::index`]) whose Latin Extended-A font some text on the page used.
     pub(crate) uses_ext: [bool; FONT_COUNT],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GlyphStyle {
+    Arabic { bold: bool, italic: bool },
+    Standard(Font),
 }
 
 struct Glyph {
@@ -452,21 +487,21 @@ fn glyph_procedure(glyph: &Glyph) -> String {
 }
 
 impl Subset {
-    fn insert(&mut self, font: Font, id: u32, source: String) -> Result<usize, Error> {
-        let key = (id, bold(font), italic(font), source.clone());
+    fn insert(&mut self, face: &Face, style: GlyphStyle, id: u32, source: String) -> Result<usize, Error> {
+        let key = (id, style, source.clone());
         if let Some(index) = self.keys.get(&key) {
             return Ok(*index);
         }
         if self.glyphs.len() >= MAX_SUBSET_GLYPHS {
             return Err(Error("PDF page has too many distinct Arabic glyphs".into()));
         }
-        let face = loaded_face(font)?;
         let raw = face.font()?;
         let location = skrifa::instance::LocationRef::new(face.instance.coords());
         let glyph = raw.outline_glyphs().get(id.into()).ok_or_else(|| Error("Missing Arabic PDF glyph outline".into()))?;
         let width =
             raw.glyph_metrics(Size::new(1000.0), location).advance_width(id.into()).ok_or_else(|| Error("Missing Arabic PDF glyph width".into()))?;
-        let mut pen = Pen { shear: if italic(font) { 0.212_556_56 } else { 0.0 }, ..Default::default() };
+        let slanted = matches!(style, GlyphStyle::Arabic { italic: true, .. });
+        let mut pen = Pen { shear: if slanted { 0.212_556_56 } else { 0.0 }, ..Default::default() };
         glyph.draw(DrawSettings::unhinted(Size::new(1000.0), location), &mut pen).map_err(|e| Error(format!("Cannot draw Arabic PDF glyph: {e}")))?;
         if pen.full || self.bytes.saturating_add(pen.path.len()).saturating_add(source.len().saturating_mul(2)) > MAX_SUBSET_BYTES {
             return Err(Error("Arabic PDF outlines exceed the page size limit".into()));
@@ -483,11 +518,13 @@ impl Subset {
 
     pub(crate) fn text(&mut self, font: Font, text: &str, size: f32, direction: TextDirection) -> Result<String, Error> {
         let layout = layout(font, text, direction)?;
+        let face = loaded_face(font, text)?;
+        let style = if needed(text) { GlyphStyle::Arabic { bold: bold(font), italic: italic(font) } } else { GlyphStyle::Standard(font) };
         let mut out = format!("/Span << /ActualText {} >> BDC\nBT\n", unicode_string(text, true));
         for item in layout.items {
             match item {
                 Item::Glyph { id, x, y, source } => {
-                    let index = self.insert(font, id, source)?;
+                    let index = self.insert(face, style, id, source)?;
                     let _ = writeln!(
                         out,
                         "/A{} {} Tf 1 0 0 1 {} {} Tm <{:02X}> Tj",
@@ -542,7 +579,7 @@ impl Subset {
                 let _ = write!(names, "/g{code} ");
                 let _ = write!(widths, "{} ", n(glyph.width));
                 let body = glyph_procedure(glyph);
-                out.stream(*next, "", body.as_bytes())?;
+                crate::text_stream(out, *next, &body)?;
                 *next += 1;
                 bounds[0] = bounds[0].min(glyph.bounds[0]);
                 bounds[1] = bounds[1].min(glyph.bounds[1]);
@@ -561,7 +598,7 @@ impl Subset {
                 cmap.push_str("endbfchar\n");
             }
             cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
-            out.stream(cmap_id, "", cmap.as_bytes())?;
+            crate::text_stream(out, cmap_id, &cmap)?;
             out.object(id,
                 &format!(
                     "<< /Type /Font /Subtype /Type3 /Name /GridCraftArabic /FontBBox [{} {} {} {}] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {procs}>> /Encoding << /Type /Encoding /Differences [1 {names}] >> /FirstChar 1 /LastChar {} /Widths [{widths}] /Resources << >> /ToUnicode {cmap_id} 0 R >>",
