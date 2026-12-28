@@ -229,6 +229,24 @@ fn objects_added_at_once_are_both_kept_with_ids_every_session_agrees_on() {
 }
 
 #[test]
+fn a_refresh_that_only_renames_a_cached_field_reaches_the_others() {
+    let mut p = room(2);
+    for (cell, input) in [("A1", "k"), ("B1", "v"), ("C1", "unused"), ("A2", "x"), ("B2", "1"), ("C2", "2")] {
+        p[0].run("cell.set", json!({"cell": cell, "input": input})).unwrap();
+    }
+    p[0].run("insert.pivotTable", json!({"source": "Sheet1!$A$1:$C$2", "destination": "Sheet1!H1", "rows": ["k"], "values": ["v"]})).unwrap();
+    p[0].run("cell.set", json!({"cell": "C1", "input": "renamed"})).unwrap();
+    exchange(&mut p);
+    p[0].run("pivot.refresh", json!({"pivot": "PivotTable1"})).unwrap();
+    exchange(&mut p);
+    settle(&mut p);
+    same(&p);
+    for q in &p {
+        assert_eq!(q.wb().sheet(0).expect("a sheet").pivots[0].cache_fields, ["k", "v", "renamed"]);
+    }
+}
+
+#[test]
 fn an_id_given_to_an_object_added_at_once_stays_when_the_one_that_kept_it_goes() {
     let mut p = room(2);
     let a = shape(&mut p[0], "B2");
