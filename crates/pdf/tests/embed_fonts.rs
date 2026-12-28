@@ -42,6 +42,8 @@ fn vietnamese_text_is_set_in_the_embedded_faces() {
 
     let pdf = drawn(text);
     assert!(holds(&pdf, "/Subtype /Type3") && holds(&pdf, "/LZWDecode") && !holds(&pdf, "STSong"));
+    let mixed = drawn("Tổng 你好");
+    assert!(holds(&mixed, "/Subtype /Type3") && holds(&mixed, "STSong"), "only what the faces lack is left to the CJK font");
     for (font, width) in Font::ALL.into_iter().zip(standard) {
         assert!((widths(font) - width).abs() < 0.1, "{font:?} keeps the layout: {width} is now {}", widths(font));
     }
