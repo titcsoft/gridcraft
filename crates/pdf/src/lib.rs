@@ -8,14 +8,15 @@
 //!   font with the `UniGB-UTF16-H` CMap instead of being replaced by `?`. Symbol uses its own
 //!   built-in encoding ([`symbol_code`]), for Greek letters and mathematical operators.
 //! - Arabic, Devanagari and Gujarati are shaped and set in embedded Type3 subsets, with exact
-//!   shaped advances.
+//!   shaped advances. After [`embed_fonts`], so is other text.
 //! - Vector drawing: rectangles, lines (solid or dashed), polygons, circles (Bézier), clipping.
 //! - RGBA images as RGB image XObjects with a soft mask for alpha (run-length encoded). The
 //!   decoded image bytes one document keeps across all its pages are capped
 //!   ([`MAX_DOC_IMAGE_BYTES`]); images past the cap are left out.
 //! - Coordinates are points with a **top-left origin** (y grows down); text `y` is the baseline.
 //!
-//! Streams are written uncompressed (images use the RunLengthDecode filter).
+//! Streams are written uncompressed (images use the RunLengthDecode filter). After [`embed_fonts`],
+//! text streams use LZW: the glyph outlines would make a file several times as large.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -23,6 +24,7 @@ mod arabic;
 mod metrics;
 mod symbol;
 
+pub use arabic::embed_fonts;
 pub use symbol::{symbol_code, symbol_width};
 
 /// Paragraph base direction. Context follows spreadsheet reading order: the first
@@ -924,7 +926,7 @@ impl Page {
 
     /// Arabic ink extents with an explicit paragraph base direction.
     pub fn text_vertical_extents_with_direction(&mut self, font: Font, size: f32, text: &str, direction: TextDirection) -> Option<(f32, f32)> {
-        if !arabic::shaped(font, text) {
+        if !arabic::has_shaped_script(font, text) {
             return None;
         }
         match arabic::vertical_extents(font, text, direction) {
@@ -1172,6 +1174,14 @@ fn pdf_text_string(text: &str) -> String {
     s
 }
 
+fn text_stream(out: &mut craft_pdf::classic::Writer, id: u32, text: &str) -> Result<(), craft_pdf::classic::Error> {
+    if arabic::embeds_standard_fonts() {
+        out.stream(id, "/Filter /LZWDecode", &craft_stream_codecs::lzw::encode(text.as_bytes(), true))
+    } else {
+        out.stream(id, "", text.as_bytes())
+    }
+}
+
 impl PdfDoc {
     pub fn new() -> PdfDoc {
         PdfDoc::default()
@@ -1388,7 +1398,7 @@ impl PdfDoc {
             let content_id = next;
             let page_id = next + 1;
             next += 2;
-            out.stream(content_id, "", content.as_bytes())?;
+            text_stream(&mut out, content_id, &content)?;
             drop(content);
             let xo = if xobjects.is_empty() { String::new() } else { format!(" /XObject << {xobjects}>>") };
             let mut link_refs = String::new();

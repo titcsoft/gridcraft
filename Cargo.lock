@@ -3489,6 +3489,7 @@ name = "gridcraft-headless"
 version = "0.20.0"
 dependencies = [
  "gridcraft-engine",
+ "gridcraft-pdf",
  "gridcraft-xlsx",
  "serde_json",
 ]

@@ -284,6 +284,10 @@ pub fn cell_print_text_override(wb: &Workbook, sh: &Sheet, c: CellRef, value: &V
     error_text.map(str::to_owned)
 }
 
+/// How far a number shrinks to fit its column before `###` replaces it. Columns are sized for the
+/// file's font, and Helvetica's digits are a tenth wider than Calibri's.
+const NUMBER_SQUEEZE: f32 = 0.85;
+
 fn text_for_print(
     b: &Block,
     placement: &TextPlacement<'_>,
@@ -300,7 +304,7 @@ fn text_for_print(
         && let Value::Number(n) = value
     {
         let digit = gridcraft_pdf::text_width(font, size, "0").max(0.1);
-        let max_chars = (avail / digit).floor().max(1.0) as usize;
+        let max_chars = (avail / NUMBER_SQUEEZE / digit).floor().max(1.0) as usize;
         return gridcraft_numfmt::format_general_fit_in(*n, max_chars.min(11), b.wb.region).unwrap_or_else(|| "#".repeat(max_chars.min(255)));
     }
     // The look's code, which a conditional format can override (#1163), formatted once by the caller.
@@ -346,7 +350,8 @@ pub(super) fn draw_text(pg: &mut Page, b: &Block, placement: TextPlacement<'_>) 
     }
     let direction = text_direction(st.align.reading_order.unwrap_or_default()).resolve(&text);
     let mut tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
-    if st.align.shrink && !st.align.wrap && tw > fit_width && tw > 0.0 {
+    let squeezed = is_num && !sh.show_formulas && tw * NUMBER_SQUEEZE <= fit_width;
+    if (squeezed || st.align.shrink && !st.align.wrap) && tw > fit_width && tw > 0.0 {
         size = (size * fit_width / tw).max(1.0);
         tw = gridcraft_pdf::text_width_with_direction(font, size, &text, direction);
     }

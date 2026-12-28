@@ -1,10 +1,12 @@
 //! Shaping and subset Type3 fonts for the scripts the standard fonts cannot draw: Arabic,
 //! Devanagari and Gujarati. Outlines use the same variation coordinates as the shaper;
-//! ActualText preserves the logical source independently of visual glyph order.
+//! ActualText preserves the logical source independently of visual glyph order. After
+//! [`embed_fonts`], other text is set in the same subsets.
 use std::{
     borrow::Cow,
     collections::BTreeMap,
     fmt::Write as _,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock, PoisonError},
 };
@@ -28,6 +30,22 @@ const MAX_SUBSET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SUBSET_GLYPHS: usize = 16_384;
 const MAX_FONT_FILE_BYTES: usize = 64 << 20;
 const SYNTHETIC_BOLD_STROKE: f32 = 30.0;
+
+/// In the order of [`Font::ALL`], without Symbol, which is last.
+static STANDARD: OnceLock<Vec<Face>> = OnceLock::new();
+
+/// Embeds `faces`, in the order of [`Font::ALL`] without Symbol, in every PDF this process writes
+/// from now on; a second call changes nothing. Otherwise a PDF only names the standard fonts, whose
+/// encodings lack most Vietnamese letters.
+pub fn embed_fonts(faces: [&'static [u8]; FONT_COUNT - 1]) -> Result<(), Error> {
+    let faces = faces.into_iter().map(|bytes| Face::new(Cow::Borrowed(bytes), 0, None)).collect::<Result<_, _>>()?;
+    let _ = STANDARD.set(faces);
+    Ok(())
+}
+
+pub(crate) fn embeds_standard_fonts() -> bool {
+    STANDARD.get().is_some()
+}
 
 /// A script drawn from its own shaped, embedded face instead of the standard fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -179,10 +197,10 @@ pub(crate) struct Shaping {
 }
 
 pub(crate) fn shaping(font: Font, text: &str) -> Shaping {
-    let mut shaping = Shaping { shaped: false, missing: 0 };
     if font == Font::Symbol {
-        return shaping;
+        return Shaping { shaped: false, missing: 0 };
     }
+    let mut shaping = Shaping { shaped: embeds_standard_fonts(), missing: 0 };
     let mut faces: [Option<&'static Face>; 3] = [None, None, None];
     for script in scripts(text, bold(font)) {
         match face(script, bold(font)) {
@@ -226,6 +244,11 @@ fn uncovered(has_face: [bool; 3], text: &str, maps: impl Fn(Script, char) -> boo
 
 pub(crate) fn shaped(font: Font, text: &str) -> bool {
     shaping(font, text).shaped
+}
+
+/// Whether some of `text` is drawn from the face of its script.
+pub(crate) fn has_shaped_script(font: Font, text: &str) -> bool {
+    font != Font::Symbol && scripts(text, bold(font)).any(|script| !matches!(face(script, bold(font)), Ok(None)))
 }
 
 /// The scripts in `text` that need a shaped face.
@@ -277,13 +300,18 @@ struct Face {
 }
 
 impl Face {
-    fn new(bytes: Cow<'static, [u8]>, index: u32, script: Script, bold: bool) -> Result<Self, Error> {
-        let font = FontRef::from_index(&bytes, index).map_err(|e| Error(format!("Invalid {} PDF font: {e}", script.name())))?;
-        if !script.sample().chars().all(|ch| font.charmap().map(ch).is_some()) {
+    fn of_script(bytes: Cow<'static, [u8]>, index: u32, script: Script, bold: bool) -> Result<Self, Error> {
+        let face = Self::new(bytes, index, Some(if bold { 700.0 } else { 400.0 }))?;
+        if !script.sample().chars().all(|ch| face.font().is_ok_and(|font| font.charmap().map(ch).is_some())) {
             return Err(Error(format!("The PDF font lacks {} glyphs", script.name())));
         }
+        Ok(face)
+    }
+
+    fn new(bytes: Cow<'static, [u8]>, index: u32, weight: Option<f32>) -> Result<Self, Error> {
+        let font = FontRef::from_index(&bytes, index).map_err(|e| Error(format!("Invalid PDF font: {e}")))?;
         let data = ShaperData::new(&font);
-        let instance = ShaperInstance::from_variations(&font, [("wght", if bold { 700.0 } else { 400.0 })]);
+        let instance = ShaperInstance::from_variations(&font, weight.map(|weight| ("wght", weight)));
         Ok(Self { bytes, index, data, instance, synthetic_bold: false })
     }
 
@@ -326,11 +354,23 @@ fn face(script: Script, is_bold: bool) -> Result<Option<&'static Face>, Error> {
 /// The glyph the face for `script` maps `ch` to, before shaping.
 #[cfg(test)]
 pub(crate) fn glyph_id(script: Script, font: Font, ch: char) -> Option<u32> {
-    loaded_face(script, font).ok()?.font().ok()?.charmap().map(ch).map(|glyph| glyph.to_u32())
+    loaded_face(Some(script), font).ok()?.font().ok()?.charmap().map(ch).map(|glyph| glyph.to_u32())
 }
 
-fn loaded_face(script: Script, font: Font) -> Result<&'static Face, Error> {
-    face(script, bold(font))?.ok_or_else(|| no_font(script))
+/// The face of `script`, or the one embedded for `font`.
+fn loaded_face(script: Option<Script>, font: Font) -> Result<&'static Face, Error> {
+    match script {
+        Some(script) => face(script, bold(font))?.ok_or_else(|| no_font(script)),
+        None => embedded_face(font).ok_or_else(|| Error("No PDF font is embedded for this text".into())),
+    }
+}
+
+fn embedded_face(font: Font) -> Option<&'static Face> {
+    STANDARD.get()?.get(font.index())
+}
+
+fn face_name(script: Option<Script>) -> &'static str {
+    script.map_or("embedded", Script::name)
 }
 
 fn no_font(script: Script) -> Error {
@@ -385,13 +425,13 @@ fn find_face(script: Script, bundled: &[(&str, &'static [u8])], dirs: &[PathBuf]
     // Bundled faces are held to the same licence check as installed ones.
     let bundled: Vec<(&str, &'static [u8])> = bundled.iter().copied().filter(|&(_, bytes)| embedding_allowed(bytes, 0)).collect();
     if let Some(bytes) = bundled_match(&bundled, is_bold) {
-        return Face::new(Cow::Borrowed(bytes), 0, script, is_bold).map(Some);
+        return Face::of_script(Cow::Borrowed(bytes), 0, script, is_bold).map(Some);
     }
     if let Some(face) = system_face(script, dirs, is_bold) {
         return Ok(Some(face));
     }
     if let Some((name, bytes)) = bundled_fallback(&bundled, is_bold) {
-        let mut face = Face::new(Cow::Borrowed(bytes), 0, script, is_bold)?;
+        let mut face = Face::of_script(Cow::Borrowed(bytes), 0, script, is_bold)?;
         face.synthetic_bold = needs_synthetic_bold(name, bytes, is_bold);
         return Ok(Some(face));
     }
@@ -421,7 +461,7 @@ fn system_face(script: Script, dirs: &[PathBuf], is_bold: bool) -> Option<Face> 
                 continue;
             }
             // A file that does not draw the script (an older collection, say) is passed over.
-            if let Ok(face) = Face::new(Cow::Borrowed(bytes), file.index, script, is_bold) {
+            if let Ok(face) = Face::of_script(Cow::Borrowed(bytes), file.index, script, is_bold) {
                 return Some(face);
             }
         }
@@ -499,7 +539,8 @@ fn has_weight_axis(bytes: &[u8]) -> bool {
 #[derive(Debug)]
 pub(crate) enum Item {
     Glyph {
-        script: Script,
+        /// `None` for a face given to [`embed_fonts`].
+        script: Option<Script>,
         id: u32,
         x: f32,
         y: f32,
@@ -575,7 +616,11 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
             }
         }
     }
-    if faces.iter().all(Option::is_none) {
+    let embedded = match embedded_face(font) {
+        Some(face) => Some((face, face.font()?)),
+        None => None,
+    };
+    if embedded.is_none() && faces.iter().all(Option::is_none) {
         return Err(match missing {
             Some(script) => no_font(script),
             None => Error("This text needs no shaped PDF font".into()),
@@ -608,63 +653,33 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
             }
             for (span, script) in spans {
                 let part = run_text.get(span.clone()).ok_or_else(|| Error("Invalid PDF text boundary".into()))?;
-                let Some((script, (face, raw))) = script.and_then(|script| Some((script, faces[script as usize].as_ref()?))) else {
-                    let part = part.chars().map(|ch| if is_line_break(ch) { ' ' } else { ch });
-                    let part: Vec<char> = if rtl { part.rev().map(mirror_ansi).collect() } else { part.collect() };
-                    for run in part.chunk_by(|a, b| run_kind(*a) == run_kind(*b)) {
-                        let (text, x) = (run.iter().collect(), layout.width);
-                        layout.width += run.iter().map(|&ch| f32::from(font.char_width(ch))).sum::<f32>();
-                        layout.items.push(match run.first().map(|&ch| run_kind(ch)) {
-                            Some(Run::Cid) => Item::Cid { text, x },
-                            Some(Run::Ext) => Item::Ext { text, x },
-                            _ => Item::Latin { text, x },
-                        });
-                    }
+                let line = Line { text: run_text, rtl };
+                if let Some((script, (face, raw))) = script.and_then(|script| Some((script, faces[script as usize].as_ref()?))) {
+                    layout.shape(&line, span, Some(script), face, raw)?;
+                    continue;
+                }
+                let Some((face, raw)) = &embedded else {
+                    layout.standard(font, part, rtl);
                     continue;
                 };
-                let shaper = face.data.shaper(raw).instance(Some(&face.instance)).build();
-                let units = shaper.units_per_em();
-                if units <= 0 {
-                    return Err(Error(format!("{} PDF font has invalid units per em", script.name())));
-                }
-                let scale = 1000.0 / units as f32;
-                let mut buffer = UnicodeBuffer::new();
-                buffer.push_str(part);
-                buffer.set_pre_context(run_text.get(..span.start).unwrap_or_default());
-                buffer.set_post_context(run_text.get(span.end..).unwrap_or_default());
-                buffer.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-                buffer.set_flags(harfrust::BufferFlags::REMOVE_DEFAULT_IGNORABLES);
-                if part.chars().any(|ch| Script::of(ch) == Some(script)) {
-                    buffer.set_script(script.tag());
-                }
-                buffer.guess_segment_properties();
-                let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
-                let mut clusters: Vec<_> = shaped.glyph_infos().iter().map(|g| g.cluster as usize).collect();
-                clusters.push(part.len());
-                clusters.sort_unstable();
-                clusters.dedup();
-                let mut previous_cluster = None;
-                for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-                    if info.glyph_id == 0 {
-                        return Err(Error(format!("The {} PDF font produced a missing glyph", script.name())));
+                let maps = |ch: char| !is_line_break(ch) && (is_control(ch) || raw.charmap().map(ch).is_some());
+                let mut pieces: Vec<(Range<usize>, bool)> = Vec::new();
+                for (i, ch) in part.char_indices() {
+                    let (at, mapped) = (span.start + i, maps(ch));
+                    match pieces.last_mut().filter(|(_, last)| *last == mapped) {
+                        Some((piece, _)) => piece.end = at + ch.len_utf8(),
+                        None => pieces.push((at..at + ch.len_utf8(), mapped)),
                     }
-                    let cluster = info.cluster as usize;
-                    let source = if previous_cluster == Some(cluster) {
-                        String::new()
+                }
+                if rtl {
+                    pieces.reverse();
+                }
+                for (piece, mapped) in pieces {
+                    if mapped {
+                        layout.shape(&line, piece, None, face, raw)?;
                     } else {
-                        let index = clusters.binary_search(&cluster).map_err(|_| Error("Invalid PDF glyph cluster".into()))?;
-                        let end = clusters.get(index + 1).copied().ok_or_else(|| Error("Invalid PDF glyph cluster".into()))?;
-                        part.get(cluster..end).ok_or_else(|| Error("Invalid PDF glyph cluster".into()))?.to_string()
-                    };
-                    previous_cluster = Some(cluster);
-                    layout.items.push(Item::Glyph {
-                        script,
-                        id: info.glyph_id,
-                        x: layout.width + pos.x_offset as f32 * scale,
-                        y: pos.y_offset as f32 * scale,
-                        source,
-                    });
-                    layout.width += pos.x_advance as f32 * scale;
+                        layout.standard(font, run_text.get(piece).unwrap_or_default(), rtl);
+                    }
                 }
             }
         }
@@ -672,13 +687,88 @@ pub(crate) fn layout(font: Font, text: &str, direction: TextDirection) -> Result
     Ok(layout)
 }
 
+/// A run of one direction in a drawn line.
+struct Line<'a> {
+    text: &'a str,
+    rtl: bool,
+}
+
+impl Layout {
+    /// Sets `part` in the standard fonts.
+    fn standard(&mut self, font: Font, part: &str, rtl: bool) {
+        let part = part.chars().map(|ch| if is_line_break(ch) { ' ' } else { ch });
+        let part: Vec<char> = if rtl { part.rev().map(mirror_ansi).collect() } else { part.collect() };
+        for run in part.chunk_by(|a, b| run_kind(*a) == run_kind(*b)) {
+            let (text, x) = (run.iter().collect(), self.width);
+            self.width += run.iter().map(|&ch| f32::from(font.char_width(ch))).sum::<f32>();
+            self.items.push(match run.first().map(|&ch| run_kind(ch)) {
+                Some(Run::Cid) => Item::Cid { text, x },
+                Some(Run::Ext) => Item::Ext { text, x },
+                _ => Item::Latin { text, x },
+            });
+        }
+    }
+
+    /// Sets the `span` of `line` in `face`, that of `script` or an embedded one.
+    fn shape(&mut self, line: &Line<'_>, span: Range<usize>, script: Option<Script>, face: &Face, raw: &FontRef<'_>) -> Result<(), Error> {
+        let part = line.text.get(span.clone()).ok_or_else(|| Error("Invalid PDF text boundary".into()))?;
+        let shaper = face.data.shaper(raw).instance(Some(&face.instance)).build();
+        let units = shaper.units_per_em();
+        if units <= 0 {
+            return Err(Error(format!("{} PDF font has invalid units per em", face_name(script))));
+        }
+        let scale = 1000.0 / units as f32;
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(part);
+        buffer.set_pre_context(line.text.get(..span.start).unwrap_or_default());
+        buffer.set_post_context(line.text.get(span.end..).unwrap_or_default());
+        buffer.set_direction(if line.rtl { Direction::RightToLeft } else { Direction::LeftToRight });
+        buffer.set_flags(harfrust::BufferFlags::REMOVE_DEFAULT_IGNORABLES);
+        if let Some(script) = script
+            && part.chars().any(|ch| Script::of(ch) == Some(script))
+        {
+            buffer.set_script(script.tag());
+        }
+        buffer.guess_segment_properties();
+        let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new());
+        let mut clusters: Vec<_> = shaped.glyph_infos().iter().map(|g| g.cluster as usize).collect();
+        clusters.push(part.len());
+        clusters.sort_unstable();
+        clusters.dedup();
+        let mut previous_cluster = None;
+        for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            if info.glyph_id == 0 {
+                return Err(Error(format!("The {} PDF font produced a missing glyph", face_name(script))));
+            }
+            let cluster = info.cluster as usize;
+            let source = if previous_cluster == Some(cluster) {
+                String::new()
+            } else {
+                let index = clusters.binary_search(&cluster).map_err(|_| Error("Invalid PDF glyph cluster".into()))?;
+                let end = clusters.get(index + 1).copied().ok_or_else(|| Error("Invalid PDF glyph cluster".into()))?;
+                part.get(cluster..end).ok_or_else(|| Error("Invalid PDF glyph cluster".into()))?.to_string()
+            };
+            previous_cluster = Some(cluster);
+            self.items.push(Item::Glyph {
+                script,
+                id: info.glyph_id,
+                x: self.width + pos.x_offset as f32 * scale,
+                y: pos.y_offset as f32 * scale,
+                source,
+            });
+            self.width += pos.x_advance as f32 * scale;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn vertical_extents(font: Font, text: &str, direction: TextDirection) -> Result<(f32, f32), Error> {
     let layout = layout(font, text, direction)?;
     let (mut ascent, mut descent) = (0.0_f32, 0.0_f32);
     for item in layout.items {
         match item {
-            Item::Glyph { script, id, y, .. } => {
-                let face = loaded_face(script, font)?;
+            Item::Glyph { script: Some(script), id, y, .. } => {
+                let face = loaded_face(Some(script), font)?;
                 let raw = face.font()?;
                 let location = skrifa::instance::LocationRef::new(face.instance.coords());
                 let (bottom, top) = if let Some(bounds) = raw.glyph_metrics(Size::new(1000.0), location).bounds(id.into()) {
@@ -701,7 +791,7 @@ pub(crate) fn vertical_extents(font: Font, text: &str, direction: TextDirection)
                 ascent = ascent.max(y + top);
                 descent = descent.max(-y - bottom);
             }
-            Item::Latin { .. } | Item::Ext { .. } | Item::Cid { .. } => {
+            Item::Glyph { script: None, .. } | Item::Latin { .. } | Item::Ext { .. } | Item::Cid { .. } => {
                 ascent = ascent.max(800.0);
                 descent = descent.max(220.0);
             }
@@ -781,7 +871,7 @@ fn is_control(ch: char) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Subset {
-    keys: BTreeMap<(Script, u32, bool, bool, String), usize>,
+    keys: BTreeMap<(FaceStyle, u32, String), usize>,
     glyphs: Vec<Glyph>,
     bytes: usize,
     /// Some text on the page set a run in the CJK CID font, so the page must declare it.
@@ -790,6 +880,12 @@ pub(crate) struct Subset {
     pub(crate) uses_ext: [bool; FONT_COUNT],
     /// Scripts (a [`Script::bit`] mask) with a glyph whose outline couldn't be drawn, left blank.
     pub(crate) missing: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FaceStyle {
+    Script { script: Script, bold: bool, italic: bool },
+    Embedded(Font),
 }
 
 struct Glyph {
@@ -810,8 +906,12 @@ fn glyph_procedure(glyph: &Glyph) -> String {
 }
 
 impl Subset {
-    fn insert(&mut self, font: Font, script: Script, id: u32, source: String) -> Result<usize, Error> {
-        let key = (script, id, bold(font), italic(font), source.clone());
+    fn insert(&mut self, font: Font, script: Option<Script>, id: u32, source: String) -> Result<usize, Error> {
+        let style = match script {
+            Some(script) => FaceStyle::Script { script, bold: bold(font), italic: italic(font) },
+            None => FaceStyle::Embedded(font),
+        };
+        let key = (style, id, source.clone());
         if let Some(index) = self.keys.get(&key) {
             return Ok(*index);
         }
@@ -822,7 +922,8 @@ impl Subset {
         let raw = face.font()?;
         let location = skrifa::instance::LocationRef::new(face.instance.coords());
         let width = raw.glyph_metrics(Size::new(1000.0), location).advance_width(id.into()).unwrap_or(0.0);
-        let mut pen = Pen { shear: if italic(font) { 0.212_556_56 } else { 0.0 }, ..Default::default() };
+        let slanted = matches!(style, FaceStyle::Script { italic: true, .. });
+        let mut pen = Pen { shear: if slanted { 0.212_556_56 } else { 0.0 }, ..Default::default() };
         // A glyph the face can't draw is left blank, keeping its advance, and its script is
         // reported missing: one damaged glyph doesn't stop the rest of the document.
         let drawn = raw
@@ -831,7 +932,7 @@ impl Subset {
             .is_some_and(|glyph| glyph.draw(DrawSettings::unhinted(Size::new(1000.0), location), &mut pen).is_ok());
         if !drawn {
             pen = Pen::default();
-            self.missing |= script.bit();
+            self.missing |= script.map_or(0, Script::bit);
         }
         if pen.full || self.bytes.saturating_add(pen.path.len()).saturating_add(source.len().saturating_mul(2)) > MAX_SUBSET_BYTES {
             return Err(Error("Shaped PDF outlines exceed the page size limit".into()));
@@ -907,7 +1008,7 @@ impl Subset {
                 let _ = write!(names, "/g{code} ");
                 let _ = write!(widths, "{} ", n(glyph.width));
                 let body = glyph_procedure(glyph);
-                out.stream(*next, "", body.as_bytes())?;
+                crate::text_stream(out, *next, &body)?;
                 *next += 1;
                 bounds[0] = bounds[0].min(glyph.bounds[0]);
                 bounds[1] = bounds[1].min(glyph.bounds[1]);
@@ -926,7 +1027,7 @@ impl Subset {
                 cmap.push_str("endbfchar\n");
             }
             cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
-            out.stream(cmap_id, "", cmap.as_bytes())?;
+            crate::text_stream(out, cmap_id, &cmap)?;
             out.object(id,
                 &format!(
                     "<< /Type /Font /Subtype /Type3 /Name /GridCraftShaped /FontBBox [{} {} {} {}] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << {procs}>> /Encoding << /Type /Encoding /Differences [1 {names}] >> /FirstChar 1 /LastChar {} /Widths [{widths}] /Resources << >> /ToUnicode {cmap_id} 0 R >>",

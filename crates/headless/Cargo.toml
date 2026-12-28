@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 gridcraft-engine = { workspace = true }
+gridcraft-pdf = { workspace = true }
 gridcraft-xlsx = { workspace = true }
 
 [dev-dependencies]

@@ -4,7 +4,7 @@ use std::time::Duration;
 use gridcraft_engine::collab::{Link, View};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{Session, io};
-use gridcraft_headless::{Error, Limits, SCHEMA, export, import, media_refs, open};
+use gridcraft_headless::{Error, Limits, SCHEMA, export, import, media_refs, open, to_pdf};
 use serde_json::json;
 
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -312,4 +312,29 @@ fn an_export_of_file_parts_that_do_not_read_is_refused() {
         let snapshot = doc.export(gridcraft_engine::collab::loro::ExportMode::Snapshot).unwrap();
         assert!(matches!(export(&snapshot, &picture.media, &Limits::default()), Err(Error::FileParts)), "{named}");
     }
+}
+
+fn numbers(rows: usize, cols: usize) -> Vec<u8> {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": vec![vec![1; cols]; rows]})).unwrap();
+    xlsx(&s.doc().unwrap().wb)
+}
+
+fn pages(pdf: &[u8]) -> usize {
+    assert!(pdf.starts_with(b"%PDF-"));
+    pdf.windows(16).filter(|w| w == b"/Type /Page /Par").count()
+}
+
+#[test]
+fn a_file_is_drawn_with_its_columns_on_one_page_up_to_the_page_limit() {
+    assert_eq!(pages(&to_pdf(&numbers(5, 40), &Limits::default()).unwrap()), 1);
+    let long = numbers(400, 1);
+    assert!(pages(&to_pdf(&long, &Limits::default()).unwrap()) > 3);
+    assert_eq!(pages(&to_pdf(&long, &Limits { max_pages: 3, ..Limits::default() }).unwrap()), 3);
+}
+
+#[test]
+fn what_is_no_workbook_is_not_drawn() {
+    assert_eq!(to_pdf(b"%PDF-1.7", &Limits::default()), Err(Error::UnknownFormat));
 }
