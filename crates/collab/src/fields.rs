@@ -239,6 +239,10 @@ pub(crate) fn sheet_changes(old: &Sheet, new: &Sheet) -> Vec<&'static str> {
         edit_ranges,
         print,
     );
+    // Pivots compare equal with other cached names, which every save writes.
+    if !out.contains(&"pivots") && pivots.iter().zip(&old.pivots).any(|(new, old)| new.cache_fields != old.cache_fields) {
+        out.push("pivots");
+    }
     out
 }
 
