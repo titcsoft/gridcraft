@@ -287,7 +287,6 @@ fn range_source_xml(sheet: &str, r: RangeRef) -> String {
     format!("<worksheetSource ref=\"{}\" sheet=\"{}\"/>", r.a1(), esc_attr(&name))
 }
 
-/// How many number headers [`refresh_region`] compares in each region.
 const REGION_SAMPLE: usize = 32;
 
 /// The headers of the source `r`, as the refresh that gave the names `cached` read them.
@@ -296,10 +295,9 @@ fn header_texts<'a>(wb: &'a Workbook, sh: &'a Sheet, r: RangeRef, cached: &[Stri
     (r.start.col..=r.end.col).map(move |c| cell_text(wb, sh, CellRef::new(r.start.row, c), region))
 }
 
-/// The region of the refresh that gave the names `cached`. Whoever refreshed can have another region
-/// than whoever saves (a server has none), and a date header reads differently in each: compared in
-/// the wrong one, a moved column takes the name of its neighbour. This is the workbook's region
-/// unless more number headers have a cached name in another one.
+/// The region of the refresh that gave the names `cached`: the workbook's, unless more of the first
+/// [`REGION_SAMPLE`] number headers have a cached name in another. The saver's can differ (a server uses
+/// the default), and a moved date column would then take its neighbour's name.
 fn refresh_region(wb: &Workbook, sh: &Sheet, r: RangeRef, cached: &[String], cell_text: CellText) -> &'static Region {
     let numbers: Vec<CellRef> = (r.start.col..=r.end.col)
         .map(|c| CellRef::new(r.start.row, c))
