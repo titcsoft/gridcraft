@@ -287,6 +287,41 @@ fn range_source_xml(sheet: &str, r: RangeRef) -> String {
     format!("<worksheetSource ref=\"{}\" sheet=\"{}\"/>", r.a1(), esc_attr(&name))
 }
 
+const REGION_SAMPLE: usize = 32;
+
+/// The headers of the source `r`, as the refresh that gave the names `cached` read them.
+fn header_texts<'a>(wb: &'a Workbook, sh: &'a Sheet, r: RangeRef, cached: &[String], cell_text: CellText) -> impl Iterator<Item = String> + 'a {
+    let region = refresh_region(wb, sh, r, cached, cell_text);
+    (r.start.col..=r.end.col).map(move |c| cell_text(wb, sh, CellRef::new(r.start.row, c), region))
+}
+
+/// The region of the refresh that gave the names `cached`: the workbook's, unless more of the first
+/// [`REGION_SAMPLE`] number headers have a cached name in another. The saver's can differ (a server uses
+/// the default), and a moved date column would then take its neighbour's name.
+fn refresh_region(wb: &Workbook, sh: &Sheet, r: RangeRef, cached: &[String], cell_text: CellText) -> &'static Region {
+    let numbers: Vec<CellRef> = (r.start.col..=r.end.col)
+        .map(|c| CellRef::new(r.start.row, c))
+        .filter(|&c| matches!(sh.value(c).scalar(), Value::Number(_)))
+        .take(if cached.is_empty() { 0 } else { REGION_SAMPLE })
+        .collect();
+    if numbers.is_empty() {
+        return wb.region;
+    }
+    let cached: HashSet<String> = cached.iter().map(|n| n.to_lowercase()).collect();
+    let known = |region: &Region| numbers.iter().filter(|&&c| cached.contains(&cell_text(wb, sh, c, region).to_lowercase())).count();
+    let (mut best, mut most) = (wb.region, known(wb.region));
+    for &region in gridcraft_core::region::all() {
+        if most == numbers.len() {
+            break;
+        }
+        let n = known(region);
+        if n > most {
+            (best, most) = (region, n);
+        }
+    }
+    best
+}
+
 /// After a read, while each cache and its source still agree: every pivot's `cache_fields` as the
 /// header texts behind the file's cache names (see [`cached_texts`]).
 pub fn recover_cache_texts(wb: &mut Workbook, cell_text: CellText) {
@@ -303,8 +338,7 @@ pub fn recover_cache_texts(wb: &mut Workbook, cell_text: CellText) {
                 let (src, r, _) = resolve_source(wb, &pt.source, si, 0)?;
                 let src = wb.sheet(src)?;
                 // Only the headers at the cached positions are compared.
-                let headers: Vec<String> =
-                    (r.start.col..=r.end.col).take(pt.cache_fields.len()).map(|c| cell_text(wb, src, CellRef::new(r.start.row, c))).collect();
+                let headers = header_texts(wb, src, r, &pt.cache_fields, cell_text).take(pt.cache_fields.len()).collect::<Vec<_>>();
                 let texts = cached_texts(&pt.cache_fields, &headers);
                 (texts != pt.cache_fields).then_some((i, texts))
             })
@@ -426,7 +460,7 @@ fn build_cache(wb: &Workbook, pt: &PivotTable, pivot_sheet: usize, cell_text: Ce
         return None;
     }
     let sh = wb.sheet(si)?;
-    let headers: Vec<String> = (r.start.col..=r.end.col).map(|c| cell_text(wb, sh, CellRef::new(r.start.row, c))).collect();
+    let headers: Vec<String> = header_texts(wb, sh, r, &pt.cache_fields, cell_text).collect();
     let mut fields = cache_fields(&headers, &pt.cache_fields);
     let find = find_db_field;
 

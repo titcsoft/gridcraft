@@ -27,15 +27,15 @@
 //! and `passthrough` keeps its PivotTable, cache and records parts unchanged (with the Data Model
 //! for a PivotTable on the model).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use gridcraft_core::date::{datetime_from_serial, iso_ymd, serial_from_iso_ymd};
-use gridcraft_core::{CellRef, DateSystem, RangeRef, Value, number_to_text};
+use gridcraft_core::{CellRef, DateSystem, RangeRef, Region, Value, number_to_text};
 use gridcraft_formula::quote_sheet;
 use gridcraft_model::{
     PivotCalcField, PivotDateGroup, PivotField, PivotFilter, PivotFunc, PivotLayout, PivotScopeItem, PivotShowAs, PivotSort, PivotTable, PivotValue,
-    Workbook,
+    Sheet, Workbook,
 };
 
 use crate::read::Ctx;

@@ -47,7 +47,7 @@ mod xml;
 #[cfg(test)]
 mod tests;
 
-use gridcraft_core::{CellRef, DateSystem};
+use gridcraft_core::{CellRef, DateSystem, Region};
 use gridcraft_model::{CalcSettings, Sheet, Workbook};
 
 pub use crypto::{DecryptError, check_encryption, decrypt};
@@ -137,8 +137,8 @@ fn import_iteration_limits(calc: &mut CalcSettings, iterations: Option<u32>, cha
     }
 }
 
-/// The text a cell shows, number format applied.
-pub type CellText = fn(&Workbook, &Sheet, CellRef) -> String;
+/// The text a cell shows in a region, number format applied.
+pub type CellText = fn(&Workbook, &Sheet, CellRef, &Region) -> String;
 
 /// What reading and writing formulas needs to know about worksheet functions, and how a cell's
 /// value is shown. The function library and number formats sit beside this crate (format crates
@@ -167,7 +167,7 @@ impl Default for FunctionInfo {
     /// number headers in another format needs the caller's `cell_text` to keep its cached names on
     /// the right columns when they were moved since the last refresh.
     fn default() -> Self {
-        FunctionInfo { is_builtin: |_| true, is_scalar_arg: |_, _| true, cell_text: |_, sh, c| sh.value(c).scalar().display() }
+        FunctionInfo { is_builtin: |_| true, is_scalar_arg: |_, _| true, cell_text: |_, sh, c, _| sh.value(c).scalar().display() }
     }
 }
 
