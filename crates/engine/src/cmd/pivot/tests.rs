@@ -2503,6 +2503,47 @@ fn saving_before_refresh_follows_swapped_formatted_number_headers() {
     assert_eq!(pt.values[0].source_col, "1.50");
 }
 
+/// A server saves a room in its own region, not in the region of the person who refreshed: a date
+/// header still keeps its name when its column moved, also after the file was read again there.
+#[test]
+fn saving_in_another_region_follows_moved_date_headers() {
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("app.region", json!({"region": "de-DE"})).unwrap();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", 46000, 46100], ["East", 1, 10], ["West", 2, 20]]})).unwrap();
+    s.execute("home.numberFormat", json!({"range": "B1:C1", "format": "Short Date"})).unwrap();
+    s.execute(
+        "insert.pivotTable",
+        json!({
+            "source": "Sheet1!A1:C3",
+            "destination": "Sheet1!H1",
+            "name": "P",
+            "rows": ["Region"],
+            "values": [{"field": "09.12.2025", "func": "sum"}]
+        }),
+    )
+    .unwrap();
+    let on_the_server = |wb: &gridcraft_model::Workbook| {
+        let mut wb = wb.clone();
+        wb.region = gridcraft_core::region::default_region();
+        let bytes = crate::io::save_bytes(&wb, "server.xlsx").unwrap();
+        gridcraft_xlsx::read_xlsx_with(&bytes, crate::io::XLSX_FUNCTIONS).unwrap().0
+    };
+    let names = |wb: &gridcraft_model::Workbook| wb.sheet(0).unwrap().pivots[0].cache_fields.clone();
+    let reopened = on_the_server(&s.doc().unwrap().wb);
+    assert_eq!(names(&reopened), ["Region", "09.12.2025", "19.03.2026"]);
+
+    let swapped = json!({"range": "B1", "values": [[46100, 46000], [10, 1], [20, 2]]});
+    s.execute("range.setValues", swapped.clone()).unwrap();
+    assert_eq!(names(&on_the_server(&s.doc().unwrap().wb)), ["Region", "19.03.2026", "09.12.2025"]);
+
+    let mut again = Session::new();
+    again.new_workbook();
+    again.doc_mut().unwrap().wb = reopened.into();
+    again.execute("range.setValues", swapped).unwrap();
+    assert_eq!(names(&on_the_server(&again.doc().unwrap().wb)), ["Region", "19.03.2026", "09.12.2025"]);
+}
+
 /// Show Formulas changes how the sheet looks, not what its headers are: a refresh and a save read
 /// the same header text, so a value field stays on its column when the columns are swapped.
 #[test]

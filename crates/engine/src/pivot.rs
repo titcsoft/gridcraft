@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use gridcraft_core::date::datetime_from_serial;
 pub use gridcraft_core::quote_sheet;
-use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value, number_to_text, split_sheet};
+use gridcraft_core::{CellError, CellRef, MAX_COLS, MAX_ROWS, RangeRef, Region, Value, number_to_text, split_sheet};
 use gridcraft_model::{
     BorderLine, BorderStyle, Cell, Chart, Color, DefinedName, Fill, HAlign, NumFmt, PivotDataCell, PivotDateGroup, PivotField, PivotFilter,
     PivotFunc, PivotItemRef, PivotLayout, PivotLookup, PivotShowAs, PivotSort, PivotTable, PivotValue, Series, Sheet, Style, StyleId, Workbook,
@@ -189,8 +189,8 @@ const FIELD_NAME_ERR: &str =
 /// The text of a source header. A refresh names the fields by it and the XLSX writer matches the
 /// cached names by it, so both must read the same: the value as the cell shows it, also while the
 /// sheet shows formulas. Excel names the field by the header as it is, spaces included.
-pub fn header_text(wb: &Workbook, sheet: &Sheet, c: CellRef) -> String {
-    crate::display::value_text_as(wb, &sheet.value(c), wb.styles.get(sheet.style_id(c)).num_fmt.as_str())
+pub fn header_text(wb: &Workbook, sheet: &Sheet, c: CellRef, region: &Region) -> String {
+    crate::display::value_text_as_in(wb, &sheet.value(c), wb.styles.get(sheet.style_id(c)).num_fmt.as_str(), region)
 }
 
 /// Reads the source list.
@@ -207,7 +207,7 @@ pub fn read_source(wb: &Workbook, text: &str, default_sheet: usize) -> Result<So
     let mut next_suffix: HashMap<String, usize> = HashMap::new();
     let mut formats = Vec::new();
     for c in r.start.col..=r.end.col {
-        let h = header_text(wb, sh, CellRef::new(r.start.row, c));
+        let h = header_text(wb, sh, CellRef::new(r.start.row, c), wb.region);
         if h.trim().is_empty() {
             return Err(FIELD_NAME_ERR.into());
         }
@@ -278,7 +278,7 @@ pub fn refresh(wb: &mut Workbook, sheet: usize, idx: usize, replace: bool) -> Re
     // header that ends in a number.
     let header_texts: Vec<String> = wb
         .sheet(src.sheet)
-        .map(|sh| (src.range.start.col..=src.range.end.col).map(|c| header_text(wb, sh, CellRef::new(src.range.start.row, c))).collect())
+        .map(|sh| (src.range.start.col..=src.range.end.col).map(|c| header_text(wb, sh, CellRef::new(src.range.start.row, c), wb.region)).collect())
         .unwrap_or_else(|| src.headers.clone());
     let h = out.height().max(1);
     let w = out.width.max(1);
