@@ -70,6 +70,7 @@ pub mod theme;
 mod updates_ui;
 #[cfg(not(target_arch = "wasm32"))]
 mod viewports;
+pub mod web_fonts;
 pub mod widgets;
 mod window_ui;
 pub mod wordart;

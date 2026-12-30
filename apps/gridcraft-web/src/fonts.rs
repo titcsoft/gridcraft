@@ -34,7 +34,7 @@ impl FontFetcher for BrowserFetcher {
 
 /// GET `url` (relative to the page) with Subresource Integrity `integrity`, aborted after
 /// `timeout_ms`.
-async fn fetch(url: &str, integrity: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
+pub(crate) async fn fetch(url: &str, integrity: &str, timeout_ms: i32) -> Result<Vec<u8>, String> {
     let window = web_sys::window().ok_or("no window")?;
     let abort = web_sys::AbortController::new().map_err(js)?;
     let init = web_sys::RequestInit::new();
