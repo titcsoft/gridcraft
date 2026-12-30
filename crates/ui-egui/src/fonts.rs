@@ -390,6 +390,18 @@ pub fn set_bound(keys: impl IntoIterator<Item = String>) {
     *bound().write().unwrap_or_else(std::sync::PoisonError::into_inner) = keys.into_iter().collect();
 }
 
+/// Marks a role of the host's served fonts ([`crate::web_fonts`]) as bound.
+pub(crate) fn bind_served(role: String) {
+    if !is_bound(&role) {
+        bound().write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(role);
+    }
+}
+
+/// Forgets every bound role while the fonts are being replaced.
+pub(crate) fn unbind_served() {
+    bound().write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
 /// Is this exact role family bound to font data?
 pub fn is_bound(role: &str) -> bool {
     bound().read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(role)
