@@ -2,6 +2,7 @@
 use super::Blob;
 use super::font_fallback::{load_fallback, load_preferred_arabic};
 use super::{Arc, Color32, FontData, FontDefinitions, FontFamily, FontId};
+use gridcraft_engine::stand_in::StandIn;
 
 /// A font from the optional craft-fonts build input (`CRAFT_FONTS_DIR` at build time; see
 /// <https://github.com/storytold/craft-fonts> and its `docs/integration.md`). The slice is empty
@@ -88,13 +89,19 @@ pub fn ui_bold(size: f32) -> FontId {
 /// The font family to use for a cell font name and weight.
 ///
 /// When the name is an installed font whose faces were bound by [`font_definitions`], that family
-/// is used; otherwise the name is bucketed to one of the built-in roles (mono/serif/cell). egui
+/// is used, then its [`StandIn`] when that one is bound; otherwise the name is bucketed to one of
+/// the built-in roles (mono/serif/cell). egui
 /// panics on a family that was never bound, so the installed branch is gated on
 /// [`crate::fonts::is_bound`] and never names a family egui hasn't been given.
 pub fn cell_family(name: &str, bold: bool, italic: bool) -> FontFamily {
     let role = crate::fonts::role_key(name, bold, italic);
     if crate::fonts::is_bound(&role) {
         return FontFamily::Name(role.into());
+    }
+    // Served beside the app in a browser ([`crate::web_fonts`]).
+    let stand_in = crate::fonts::role_key(StandIn::for_font(name).family(), bold, italic);
+    if crate::fonts::is_bound(&stand_in) {
+        return FontFamily::Name(stand_in.into());
     }
     let lower = name.to_ascii_lowercase();
     if lower.contains("courier") || lower.contains("mono") || lower.contains("consolas") {
@@ -697,6 +704,17 @@ mod font_binding_tests {
         // The same family in a style that wasn't bound falls back to a built-in role that is.
         let FontFamily::Name(fallback) = cell_family("Ubuntu", false, true) else { panic!("should name a family") };
         assert!(crate::fonts::is_bound(&fallback), "the fallback is a bound role");
+        crate::fonts::set_bound(always_bound());
+    }
+
+    #[test]
+    fn a_font_that_is_not_installed_is_drawn_in_its_served_stand_in() {
+        let _g = crate::fonts::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let served = StandIn::ALL.map(|font| crate::fonts::role_key(font.family(), true, false));
+        crate::fonts::set_bound(always_bound().into_iter().chain(served));
+        for (name, family) in [("Tahoma", "Liberation Sans"), ("Courier New", "Liberation Mono"), ("Times New Roman", "Liberation Serif")] {
+            assert_eq!(cell_family(name, true, false), FontFamily::Name(crate::fonts::role_key(family, true, false).into()));
+        }
         crate::fonts::set_bound(always_bound());
     }
 
