@@ -273,9 +273,9 @@ the publisher.
 
 ## Icons
 
-`assets/app-icon/gridcraft.svg` is a **placeholder** (an original ledger-page drawing on
-GridCraft green) until the owner makes GridCraft's engraved creature portrait. `packaging/icons.sh` regenerates the 1024 px PNG, the macOS 512 px
-PNG, the `.icns` (iconutil), the `.ico` (`cargo xtask ico`) and the hicolor PNGs from it; it
+`assets/app-icon/gridcraft.svg` and `gridcraft-small.svg` (24 px and less) are the masters, drawn by
+titcsoft for this fork (`assets/app-icon/README.md`). `packaging/icons.sh` regenerates the 1024 px PNG, the macOS 512 px
+PNG, the `.icns` (iconutil), the `.ico` (`cargo xtask ico`) and the hicolor PNGs from them; it
 needs `resvg`. The outputs are committed, so packaging never needs those tools. Every file has a
 row in `ATTRIBUTION.md` (`cargo xtask assets`).
 
