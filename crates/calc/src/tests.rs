@@ -4163,3 +4163,52 @@ fn opt_in_keeps_only_the_unavailable_error_that_reaches_the_result() {
     t.set("A1", "FALSE");
     assert_eq!(t.num("C1"), 22.0);
 }
+
+#[test]
+fn lookups_in_a_wide_table_answer_as_over_the_whole_of_it() {
+    let mut t = T::new();
+    for (row, cells) in [["1", "a", "10", "x"], ["2", "b", "20", "y"], ["3", "c", "=C1+C2", ""], ["5", "d", "40", "z"]].iter().enumerate() {
+        for (col, input) in ["A", "B", "C", "D"].iter().zip(cells).filter(|(_, input)| !input.is_empty()) {
+            t.set(&format!("{col}{}", row + 1), input);
+        }
+    }
+    let error = |e| Value::Error(e);
+    let cases = [
+        ("=VLOOKUP(3,A1:D4,3,FALSE)", Value::Number(30.0)),
+        ("=VLOOKUP(4,A1:D4,2)", Value::from("c")),
+        ("=VLOOKUP(2,A1:D4,1,FALSE)", Value::Number(2.0)),
+        ("=VLOOKUP(2,A1:D4,4.9,FALSE)", Value::from("y")),
+        ("=VLOOKUP(2,A1:D4,\"2\",FALSE)", Value::from("b")),
+        ("=VLOOKUP(3,A1:D4,4,FALSE)&\"-\"", Value::from("-")),
+        ("=VLOOKUP(4,A1:D4,3,FALSE)", error(CellError::NA)),
+        ("=VLOOKUP(2,A1:D4,5,FALSE)", error(CellError::Ref)),
+        ("=VLOOKUP(2,A1:D4,0,FALSE)", error(CellError::Value)),
+        ("=VLOOKUP(2,A1:D4,1/0,FALSE)", error(CellError::Div0)),
+        ("=SUM(VLOOKUP({1,5},A1:D4,3,FALSE))", Value::Number(50.0)),
+        ("=SUM(VLOOKUP(2,A1:D4,{1,3},FALSE))", Value::Number(22.0)),
+        ("=HLOOKUP(\"a\",A1:D4,3,FALSE)", Value::from("c")),
+        ("=HLOOKUP(10,A1:D4,4,FALSE)", Value::Number(40.0)),
+        ("=HLOOKUP(10,A1:D4,5,FALSE)", error(CellError::Ref)),
+    ];
+    for (formula, expected) in cases {
+        t.set("F1", formula);
+        assert_eq!(t.get("F1"), expected, "{formula}");
+    }
+    // A change anywhere in the returned column reaches the lookup.
+    t.set("F1", "=VLOOKUP(3,A1:D4,3,FALSE)");
+    t.set("C2", "70");
+    assert_eq!(t.num("F1"), 80.0);
+}
+
+/// Excel calls this circular; XLOOKUP and INDEX answer here too.
+#[test]
+fn a_lookup_inside_its_own_table_answers_unless_it_reads_itself() {
+    let mut t = T::new();
+    for (at, input) in [("A1", "1"), ("B1", "7"), ("A2", "2"), ("B2", "8")] {
+        t.set(at, input);
+    }
+    t.set("C1", "=VLOOKUP(2,A1:C2,2,FALSE)");
+    assert_eq!(t.get("C1"), Value::Number(8.0));
+    t.set("C1", "=VLOOKUP(2,A1:C2,3,FALSE)");
+    assert_eq!(t.calc.circular, [(0, c("C1"))]);
+}

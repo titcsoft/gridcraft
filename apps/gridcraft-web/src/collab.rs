@@ -77,6 +77,8 @@ const MAX_MEDIA_BYTES: usize = 64 << 20;
 struct State {
     link: Option<Link>,
     open: Option<Open>,
+    /// When the room was there to open, in egui's seconds ([`State::gives_way`]).
+    opens_from: Option<f64>,
     doc: Option<u64>,
     read_only: bool,
     read_only_shown: Option<bool>,
@@ -103,6 +105,7 @@ struct Peer {
 pub struct Room {
     state: Rc<RefCell<State>>,
     target: web_sys::EventTarget,
+    ctx: egui::Context,
 }
 
 impl Room {
@@ -131,17 +134,20 @@ impl Room {
                 on.forget();
             }
         }
-        Room { state, target }
+        Room { state, target, ctx: ctx.clone() }
     }
 
     /// Opens what the page asked for, takes in what arrived, and tells the page what changed.
     /// Runs every frame, after the app's own: a command flushes its edit into the document as it
     /// runs, so the page hears of it in the same frame.
     pub fn frame(&self, app: &mut SheetApp) {
-        let tell = match self.state.try_borrow_mut() {
-            Ok(mut s) => s.frame(app),
-            Err(_) => return,
-        };
+        let Ok(mut state) = self.state.try_borrow_mut() else { return };
+        if state.gives_way(self.ctx.input(|i| i.time)) {
+            return self.ctx.request_repaint();
+        }
+        let tell = state.frame(app);
+        // What it hears may ask for something at once.
+        drop(state);
         for (name, detail) in tell {
             if let Err(e) = dispatch(&self.target, name, &detail) {
                 log::warn!("{name}: {e}");
@@ -150,7 +156,17 @@ impl Room {
     }
 }
 
+/// How long the page gets to draw that the room is being opened, in seconds.
+const PAGE_DRAWS: f64 = 0.1;
+
 impl State {
+    /// Whether a room waits to be opened and the page still has to draw that it is: a large
+    /// workbook takes a while to calculate, and the browser draws nothing meanwhile.
+    fn gives_way(&mut self, now: f64) -> bool {
+        let waits = self.open.is_some() && self.link.is_some();
+        waits && now - *self.opens_from.get_or_insert(now) < PAGE_DRAWS
+    }
+
     fn frame(&mut self, app: &mut SheetApp) -> Vec<(&'static str, JsValue)> {
         let mut tell = Vec::new();
         if let (Some(open), Some(link)) = (self.open.take(), self.link.clone()) {
