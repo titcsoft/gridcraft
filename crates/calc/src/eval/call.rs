@@ -1,7 +1,8 @@
 use super::array::{Acc, Agg, zip2, zip3};
 use super::format::same_kind;
 use super::special::{ev_shape, resized_sum_range, resizes_sum_range};
-use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, Pipe, Value, compare, err};
+use super::{Area, Arg, Array, CellError, Ev, Evaluator, Expr, FnCtx, Lambda, MAX_CELLS, Pipe, Value, compare, err};
+use gridcraft_core::{CellRef, RangeRef};
 use std::sync::Arc;
 
 /// What a call of a function can evaluate to, by [`Evaluator::call`]'s dispatch (see
@@ -336,6 +337,51 @@ impl<'h> Evaluator<'h> {
         }
     }
 
+    /// The two lines VLOOKUP or HLOOKUP takes from the table `area`, the one it searches and the one
+    /// at `index` it returns from, and the place of the latter among them. A large sheet of lookups
+    /// would otherwise copy the whole table for each. `None` reads the table whole: for any other
+    /// function, a table of no more than those lines, and an index that is not one number inside it.
+    fn lookup_lines(&mut self, name: &str, area: Area, index: &Expr) -> Option<(Value, f64)> {
+        let vertical = match name {
+            "VLOOKUP" => true,
+            "HLOOKUP" => false,
+            _ => return None,
+        };
+        let range = self.read_range(&area);
+        let (lines, length) = if vertical { (range.width(), range.height()) } else { (range.height(), range.width()) };
+        if lines <= 2 {
+            return None;
+        }
+        let Value::Number(index) = self.value(index) else { return None };
+        if !(1.0..f64::from(lines) + 1.0).contains(&index) {
+            return None;
+        }
+        let line = index.trunc() as u32 - 1;
+        let count = if line == 0 { 1 } else { 2 };
+        if u64::from(length) * count > MAX_CELLS || !self.spend(u64::from(length) * count) {
+            return None;
+        }
+        let mut read = |line: u32| {
+            let (start, end) = if vertical {
+                let col = range.start.col + line;
+                (CellRef::new(range.start.row, col), CellRef::new(range.end.row, col))
+            } else {
+                let row = range.start.row + line;
+                (CellRef::new(row, range.start.col), CellRef::new(row, range.end.col))
+            };
+            self.host.range_values(area.sheet, RangeRef::new(start, end))
+        };
+        let keys = read(0);
+        let data = match line {
+            0 => keys,
+            _ if vertical => keys.into_iter().zip(read(line)).flat_map(|(key, value)| [key, value]).collect(),
+            _ => [keys, read(line)].concat(),
+        };
+        let (count, length) = (count as usize, length as usize);
+        let (rows, cols) = if vertical { (length, count) } else { (count, length) };
+        Some((Array::new(rows, cols, data)?.into(), count as f64))
+    }
+
     pub(super) fn builtin(&mut self, name: &str, args: &[Expr]) -> Ev {
         let Some(spec) = gridcraft_functions::lookup(name) else {
             // A defined name holding a LAMBDA, or a LET-bound lambda. `Walk::collect` in
@@ -365,8 +411,26 @@ impl<'h> Evaluator<'h> {
             "PIVOTBY" => Some(3),
             _ => None,
         };
+        // VLOOKUP/HLOOKUP: where the line they return is in the table read for them.
+        let mut lookup_line = None;
         for (i, a) in args.iter().enumerate() {
+            if i == 2
+                && let Some(line) = lookup_line
+            {
+                evaluated.push(Arg::val(Value::Number(line)));
+                continue;
+            }
             let mut ev = self.eval(a);
+            if i == 1
+                && let Ev::R(areas) = &ev
+                && let [area] = areas.as_slice()
+                && let Some(index) = args.get(2)
+                && let Some((table, line)) = self.lookup_lines(name, *area, index)
+            {
+                evaluated.push(Arg::reference(table));
+                lookup_line = Some(line);
+                continue;
+            }
             if lambda_at == Some(i)
                 && let Ev::L(l) = &ev
             {

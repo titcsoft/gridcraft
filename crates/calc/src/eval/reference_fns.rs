@@ -568,4 +568,11 @@ mod tests {
         let (v, _) = eval("=INDEX({1,2,3;4,5,6;7,8,9},{1,3},2)");
         assert!(matches!(&v, Value::Array(a) if a.data == vec![Value::number(2.0), Value::number(8.0)]), "{v:?}");
     }
+
+    #[test]
+    fn lookups_read_the_searched_and_the_returned_line_alone() {
+        assert_eq!(eval("=VLOOKUP(\"x\",A1:AK190,22,FALSE)").1, 2 * 190);
+        assert_eq!(eval("=VLOOKUP(\"x\",A1:AK190,1,FALSE)").1, 190);
+        assert_eq!(eval("=HLOOKUP(\"x\",A1:Z40,7,FALSE)").1, 2 * 26);
+    }
 }
