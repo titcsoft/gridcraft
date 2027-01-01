@@ -1,17 +1,18 @@
 //! Fonts a browser host serves beside the app. A browser has no installed fonts to draw a workbook
-//! with, so the host keeps these files, the web app fetches them and hands them here. Carlito is as
-//! wide as Calibri and Liberation as wide as Arial and Times New Roman. A cell set in a font this
-//! does not know is drawn in the Times New Roman twin. Until the files arrive, and without them,
-//! the interface font stays in use.
+//! with, so the host keeps these files, the web app fetches them and hands them here. They are the
+//! four families of [`StandIn`], which says which of them a cell's font is drawn in. Until the files
+//! arrive, and without them, the interface font stays in use.
 
 use std::sync::{Arc, OnceLock};
 
 use egui::{FontData, FontFamily};
+use gridcraft_engine::stand_in::StandIn;
 
 use crate::theme::{CELL, CELL_BOLD, CELL_BOLD_ITALIC, CELL_ITALIC, SERIF};
 
-/// The files [`provide`] understands, without `.ttf`: each family Regular, Bold, Italic, Bold Italic.
-pub const FILES: [&str; 12] = [
+/// The files [`provide`] understands, without `.ttf`: the families in the order of [`StandIn::ALL`],
+/// each in the order of [`STYLES`].
+pub const FILES: [&str; 16] = [
     "LiberationSerif-Regular",
     "LiberationSerif-Bold",
     "LiberationSerif-Italic",
@@ -20,17 +21,23 @@ pub const FILES: [&str; 12] = [
     "LiberationSans-Bold",
     "LiberationSans-Italic",
     "LiberationSans-BoldItalic",
+    "LiberationMono-Regular",
+    "LiberationMono-Bold",
+    "LiberationMono-Italic",
+    "LiberationMono-BoldItalic",
     "Carlito-Regular",
     "Carlito-Bold",
     "Carlito-Italic",
     "Carlito-BoldItalic",
 ];
 
+/// Bold and italic of the four faces of a family.
 const STYLES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
 
-/// The workbook font names with a twin among [`FILES`], and where its four faces start there.
-const NAMES: [(&str, usize); 7] =
-    [("Times New Roman", 0), ("Arial", 4), ("Helvetica", 4), ("Calibri", 8), ("Calibri Light", 8), ("Aptos", 8), ("Carlito", 8)];
+/// The egui family of each file in [`FILES`], in that order.
+fn roles() -> impl Iterator<Item = String> {
+    StandIn::ALL.into_iter().flat_map(|font| STYLES.map(|(bold, italic)| crate::fonts::role_key(font.family(), bold, italic)))
+}
 
 static FACES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
 
@@ -59,11 +66,7 @@ pub(crate) fn apply(ctx: &egui::Context) {
     let mut fonts = ctx.fonts(|f| f.definitions().clone());
     if fonts.font_data.contains_key(FILES[0]) {
         // The new families exist from the pass after `set_fonts`; only then may cells name them.
-        for (name, _) in NAMES {
-            for (bold, italic) in STYLES {
-                crate::fonts::bind_served(crate::fonts::role_key(name, bold, italic));
-            }
-        }
+        roles().for_each(crate::fonts::bind_served);
         return;
     }
     add_to(&mut fonts, faces);
@@ -72,21 +75,19 @@ pub(crate) fn apply(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-/// Adds the faces in front of the cell and serif roles and gives each known name its own family.
+/// Gives each face a family of its own, and puts Liberation Serif in front of the cell and serif
+/// roles, which draw text that names no font.
 /// Every chain keeps what it had behind the new face, for the characters that face lacks.
 fn add_to(fonts: &mut egui::FontDefinitions, faces: &[&'static [u8]]) {
     for (file, bytes) in FILES.into_iter().zip(faces) {
         fonts.font_data.insert(file.to_string(), Arc::new(FontData::from_static(bytes)));
     }
     let behind = |fonts: &egui::FontDefinitions, role: &str| fonts.families.get(&FontFamily::Name(role.into())).cloned().unwrap_or_default();
-    for (name, first) in NAMES {
-        for (i, (bold, italic)) in STYLES.into_iter().enumerate() {
-            let mut chain = vec![FILES[first + i].to_string()];
-            chain.extend(behind(fonts, CELL));
-            fonts.families.insert(FontFamily::Name(crate::fonts::role_key(name, bold, italic).into()), chain);
-        }
+    for (role, file) in roles().zip(FILES) {
+        let mut chain = vec![file.to_string()];
+        chain.extend(behind(fonts, CELL));
+        fonts.families.insert(FontFamily::Name(role.into()), chain);
     }
-    // The first four files are the Times New Roman twin.
     for (role, file) in [(CELL, FILES[0]), (CELL_BOLD, FILES[1]), (CELL_ITALIC, FILES[2]), (CELL_BOLD_ITALIC, FILES[3]), (SERIF, FILES[0])] {
         fonts.families.entry(FontFamily::Name(role.into())).or_default().insert(0, file.to_string());
     }
@@ -104,14 +105,15 @@ mod tests {
     }
 
     #[test]
-    fn each_name_and_role_leads_with_its_twin_and_keeps_the_fallbacks() {
+    fn each_role_leads_with_its_face_and_keeps_the_fallbacks() {
         let mut fonts = egui::FontDefinitions::default();
         fonts.families.insert(FontFamily::Name(CELL.into()), vec!["ui".into(), "emoji".into()]);
-        let faces: [&'static [u8]; 12] = [&[0]; 12];
+        let faces: [&'static [u8]; 16] = [&[0]; 16];
         add_to(&mut fonts, &faces);
         let chain = |role: &str| fonts.families[&FontFamily::Name(role.into())].clone();
-        assert_eq!(chain(&crate::fonts::role_key("Calibri", true, false)), ["Carlito-Bold", "ui", "emoji"]);
-        assert_eq!(chain(&crate::fonts::role_key("Arial", false, true)), ["LiberationSans-Italic", "ui", "emoji"]);
+        assert_eq!(chain(&crate::fonts::role_key("Carlito", true, false)), ["Carlito-Bold", "ui", "emoji"]);
+        assert_eq!(chain(&crate::fonts::role_key("Liberation Sans", false, true)), ["LiberationSans-Italic", "ui", "emoji"]);
+        assert_eq!(chain(&crate::fonts::role_key("Liberation Mono", true, true)), ["LiberationMono-BoldItalic", "ui", "emoji"]);
         assert_eq!(chain(CELL), ["LiberationSerif-Regular", "ui", "emoji"]);
         assert_eq!(chain(SERIF), ["LiberationSerif-Regular"]);
     }
