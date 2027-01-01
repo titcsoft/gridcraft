@@ -2,7 +2,8 @@
 //! fields and formula results, with styles compared by content. The main check compares the view
 //! of a replica's model with the view of a model read fresh from its document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use gridcraft_core::{RangeRef, Value};
 use gridcraft_model::{StyleId, Workbook};
@@ -30,7 +31,8 @@ struct SheetView {
 struct CellView {
     value: Value,
     formula: Option<(String, Option<RangeRef>, bool)>,
-    style: Option<String>,
+    /// One text for all the cells of a style: a sheet can have a hundred thousand styled blanks.
+    style: Option<Arc<str>>,
     py: Option<String>,
 }
 
@@ -38,6 +40,16 @@ impl View {
     pub fn of(wb: &Workbook) -> View {
         let mut styles = Styles::default();
         let normal = wb.styles.get(StyleId::DEFAULT);
+        let mut shared = HashMap::new();
+        let mut cell_style = |id: StyleId| -> Option<Arc<str>> {
+            shared
+                .entry(id)
+                .or_insert_with(|| {
+                    let style = wb.styles.get(id);
+                    (style != normal).then(|| json(style).into())
+                })
+                .clone()
+        };
         let text = |fields: crate::fields::Fields| fields.into_iter().map(|(k, v)| (k, v.to_string())).collect();
         let sheets = wb
             .sheets
@@ -51,11 +63,10 @@ impl View {
                     .cells
                     .iter()
                     .filter_map(|(at, c)| {
-                        let style = wb.styles.get(c.style);
                         let cell = CellView {
                             value: if c.formula.is_some() { Value::Empty } else { c.value.clone() },
                             formula: c.formula.as_deref().map(|f| (f.text.clone(), f.array, f.dynamic)),
-                            style: (style != normal).then(|| json(style)),
+                            style: cell_style(c.style),
                             py: c.py.as_deref().map(|p| serde_json::to_string(p).unwrap_or_default()),
                         };
                         let blank = cell.value.is_empty() && cell.formula.is_none() && cell.style.is_none() && cell.py.is_none();
@@ -100,4 +111,24 @@ impl View {
 fn map_difference<K: Ord + std::fmt::Debug, V: PartialEq + std::fmt::Debug>(at: &str, a: &BTreeMap<K, V>, b: &BTreeMap<K, V>) -> Option<String> {
     let keys = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>();
     keys.into_iter().find(|k| a.get(k) != b.get(k)).map(|k| format!("{at} {k:?}: {:?} vs {:?}", a.get(k), b.get(k)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gridcraft_core::CellRef;
+    use gridcraft_model::Cell;
+
+    #[test]
+    fn cells_of_one_style_share_its_text() {
+        let mut wb = Workbook::default();
+        let bold = wb.styles.derive(StyleId::DEFAULT, |s| s.font.bold = true);
+        let sheet = Arc::make_mut(&mut wb.sheets[0]);
+        for col in 0..2 {
+            sheet.cells.set(CellRef::new(0, col), Cell { style: bold, ..Cell::default() });
+        }
+        let view = View::of(&wb);
+        let style = |col| view.sheets[0].cells[&(0, col)].style.as_ref().unwrap();
+        assert!(Arc::ptr_eq(style(0), style(1)));
+    }
 }

@@ -187,6 +187,8 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
         let snapshot = link.snapshot().map_err(|e| Error::Room(e.to_string()))?;
         let media = link.take_media();
         let seeded = View::of(&s.doc().map_err(|e| Error::Room(e.to_string()))?.wb);
+        // The gate holds the workbook again, so what was seeded makes room for it.
+        drop((s, link));
         let read = open(&snapshot, &media)?;
         if let Some(d) = seeded.difference(&View::of(&read)) {
             return Err(Error::Gate(d));
